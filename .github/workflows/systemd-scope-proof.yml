@@ -1,0 +1,47 @@
+name: systemd scope proof
+
+# One-off, manual: runs the real-systemd regression from PR #5072 on a Linux
+# runner with a live systemd user manager, once at the PR head (pass-after) and
+# once against the pre-fix tree (fail-before). Evidence only; not part of CI.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+      - name: System + user manager
+        run: |
+          set -x
+          systemctl --version | head -2
+          sudo loginctl enable-linger "$USER" || true
+          sudo systemctl start "user@$(id -u).service" || true
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          sleep 3
+          ls -l "/run/user/$(id -u)" || true
+          systemctl --user status --no-pager || true
+          systemd-run --user --scope --collect --quiet -- true && echo "scope-probe-ok" || echo "scope-probe-failed"
+      - name: Install
+        run: uv sync --extra dev
+      - name: Stage the regression outside tests/ (no repo conftest)
+        run: |
+          mkdir -p /tmp/proof
+          cp tests/test_install/test_runtime_systemd_scope_real.py /tmp/proof/test_scope_real.py
+      - name: Pass-after (PR head)
+        run: |
+          set -o pipefail
+          HEADROOM_SCOPE_PROOF_TARGET="$PWD" uv run pytest /tmp/proof/test_scope_real.py -q 2>&1 | tail -40
+      - name: Fail-before (pre-fix tree)
+        run: |
+          set -o pipefail
+          git worktree add /tmp/pre 6a50f22cb
+          HEADROOM_SCOPE_PROOF_TARGET=/tmp/pre uv run pytest /tmp/proof/test_scope_real.py -q -k oneshot 2>&1 | tail -40
